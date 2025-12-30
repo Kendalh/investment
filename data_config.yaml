@@ -1,0 +1,26 @@
+# 指数数据配置文件
+indices:
+  # 上证50
+  - symbol: "000016"
+    name: "上证50"
+  # 沪深300
+  - symbol: "000300"
+    name: "沪深300"
+  # 中证500
+  - symbol: "000905"
+    name: "中证500"
+  # 科创50
+  - symbol: "000688"
+    name: "科创50"
+  # 红利指数
+  - symbol: "000015"
+    name: "红利指数"
+
+# 默认时间区间
+date_range:
+  start: "2015-01-01"
+  end: "2025-12-29"
+
+# 数据库配置
+database:
+  path: "investment_data.db"
