@@ -1,0 +1,857 @@
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Tuple, Any
+from abc import ABC, abstractmethod
+import matplotlib.pyplot as plt
+from dataclasses import dataclass, field
+
+# 设置中文显示
+plt.rcParams['font.sans-serif'] = ['SimHei']
+plt.rcParams['axes.unicode_minus'] = False
+
+# ==============================
+# 1. 数据结构定义
+# ==============================
+@dataclass
+class AssetInfo:
+    """资产定义"""
+    symbol: str
+    name: str
+    
+@dataclass
+class Position:
+    """持仓定义"""
+    asset: AssetInfo
+    quantity: float = 0.0
+    value: float = 0.0
+    
+    def update_value(self, current_price: float):
+        """更新持仓价值"""
+        self.value = self.quantity * current_price
+        return self.value
+
+# ==============================
+# 2. 策略基类（支持多资产）
+# ==============================
+class MultiAssetStrategy(ABC):
+    """多资产策略基类 - 支持多个资产的配置"""
+    
+    def __init__(self, name: str):
+        self.name = name
+        self.parameters = {}
+        self.asset_list = []  # 资产列表
+    
+    def set_assets(self, asset_list: List[AssetInfo]):
+        """设置策略关注的资产列表"""
+        self.asset_list = asset_list
+        return self
+    
+    @abstractmethod
+    def generate_signals(self, date: datetime, 
+                        current_prices: Dict[str, float], 
+                        current_cash: float,
+                        current_positions: Dict[str, Position],
+                        **kwargs) -> Dict[str, Dict]:
+        """
+        生成交易信号（支持多资产）
+        
+        返回: {
+            'asset_symbol1': {
+                'action': 'buy/sell/hold',
+                'quantity': 数量,
+                'amount': 金额,
+                'description': 说明
+            },
+            'asset_symbol2': {...},
+            ...
+        }
+        """
+        pass
+    
+    def set_parameters(self, **kwargs):
+        """设置策略参数"""
+        self.parameters.update(kwargs)
+        return self
+
+# ==============================
+# 3. 具体策略实现
+# ==============================
+class RegularInvestmentStrategy(MultiAssetStrategy):
+    """多资产定时定额定投策略"""
+    
+    def __init__(self, monthly_investment: float = 1000, investment_day: int = 1):
+        super().__init__(f"多资产定时定额(每月{investment_day}日投{monthly_investment}元)")
+        self.monthly_investment = monthly_investment
+        self.investment_day = investment_day
+        self.last_invested_month = None
+        
+    def generate_signals(self, date: datetime, 
+                        current_prices: Dict[str, float], 
+                        current_cash: float,
+                        current_positions: Dict[str, Position],
+                        **kwargs) -> Dict[str, Dict]:
+        
+        is_trading_day = kwargs.get('is_trading_day', True)
+        
+        if not is_trading_day:
+            return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '非交易日'} 
+                   for symbol in current_prices.keys()}
+        
+        # 检查是否到定投日
+        current_month = date.strftime('%Y-%m')
+        
+        if date.day == self.investment_day:
+            if self.last_invested_month != current_month:
+                self.last_invested_month = current_month
+                
+                # 等额分配到每个资产
+                asset_count = len(self.asset_list)
+                if asset_count == 0:
+                    asset_count = len(current_prices)
+                
+                if asset_count > 0:
+                    per_asset_amount = self.monthly_investment / asset_count
+                    
+                    signals = {}
+                    for asset in (self.asset_list if self.asset_list else 
+                                 [AssetInfo(symbol, symbol) for symbol in current_prices.keys()]):
+                        
+                        if current_cash >= per_asset_amount and asset.symbol in current_prices:
+                            price = current_prices[asset.symbol]
+                            buy_quantity = per_asset_amount / price if price > 0 else 0
+                            
+                            signals[asset.symbol] = {
+                                'action': 'buy',
+                                'quantity': buy_quantity,
+                                'amount': per_asset_amount,
+                                'description': f'定时定额买入 {buy_quantity:.4f} 份'
+                            }
+                        else:
+                            signals[asset.symbol] = {
+                                'action': 'hold',
+                                'quantity': 0,
+                                'amount': 0,
+                                'description': f'现金不足或价格无效: {per_asset_amount}元 vs {current_cash:.2f}元'
+                            }
+                    
+                    return signals
+        
+        return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '等待定投日'} 
+               for symbol in current_prices.keys()}
+
+class RebalanceStrategy(MultiAssetStrategy):
+    """多资产再平衡策略 - 定期将资产调整到目标比例"""
+    
+    def __init__(self, target_weights: Dict[str, float] = None, rebalance_day: int = 1):
+        """
+        初始化再平衡策略
+        
+        参数:
+            target_weights: 目标权重，如 {'510300': 0.5, '511010': 0.5}
+            rebalance_day: 再平衡日（每月第几天）
+        """
+        if target_weights is None:
+            target_weights = {}
+        
+        # 确保权重和为1
+        total_weight = sum(target_weights.values())
+        if total_weight > 0:
+            target_weights = {k: v/total_weight for k, v in target_weights.items()}
+        
+        weight_desc = ', '.join([f'{k}:{v:.0%}' for k, v in target_weights.items()])
+        super().__init__(f"再平衡策略({weight_desc})")
+        
+        self.target_weights = target_weights
+        self.rebalance_day = rebalance_day
+        self.last_rebalanced_month = None
+        
+    def generate_signals(self, date: datetime, 
+                        current_prices: Dict[str, float], 
+                        current_cash: float,
+                        current_positions: Dict[str, Position],
+                        **kwargs) -> Dict[str, Dict]:
+        
+        is_trading_day = kwargs.get('is_trading_day', True)
+        
+        if not is_trading_day:
+            return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '非交易日'} 
+                   for symbol in current_prices.keys()}
+        
+        # 检查是否到再平衡日
+        current_month = date.strftime('%Y-%m')
+        
+        signals = {}
+        
+        if date.day == self.rebalance_day:
+            if self.last_rebalanced_month != current_month:
+                self.last_rebalanced_month = current_month
+                
+                # 计算当前总资产
+                total_asset_value = current_cash
+                for symbol, position in current_positions.items():
+                    if symbol in current_prices:
+                        position.update_value(current_prices[symbol])
+                        total_asset_value += position.value
+                
+                # 计算目标市值
+                target_values = {}
+                for symbol, weight in self.target_weights.items():
+                    if symbol in current_prices:
+                        target_values[symbol] = total_asset_value * weight
+                
+                # 生成交易信号
+                for symbol, target_value in target_values.items():
+                    if symbol in current_prices and symbol in current_positions:
+                        price = current_prices[symbol]
+                        current_position = current_positions[symbol]
+                        current_value = current_position.value
+                        
+                        # 计算需要调整的金额
+                        adjustment_value = target_value - current_value
+                        
+                        if abs(adjustment_value) > 1:  # 避免微小调整
+                            adjustment_quantity = adjustment_value / price
+                            
+                            if adjustment_quantity > 0:  # 需要买入
+                                signals[symbol] = {
+                                    'action': 'buy',
+                                    'quantity': adjustment_quantity,
+                                    'amount': adjustment_value,
+                                    'description': f'再平衡买入 {adjustment_quantity:.4f} 份'
+                                }
+                            else:  # 需要卖出
+                                signals[symbol] = {
+                                    'action': 'sell',
+                                    'quantity': abs(adjustment_quantity),
+                                    'amount': abs(adjustment_value),
+                                    'description': f'再平衡卖出 {abs(adjustment_quantity):.4f} 份'
+                                }
+                        else:
+                            signals[symbol] = {
+                                'action': 'hold',
+                                'quantity': 0,
+                                'amount': 0,
+                                'description': '已达到目标权重'
+                            }
+                    elif symbol in current_prices:  # 新资产，还没有持仓
+                        price = current_prices[symbol]
+                        target_quantity = target_value / price
+                        
+                        signals[symbol] = {
+                            'action': 'buy',
+                            'quantity': target_quantity,
+                            'amount': target_value,
+                            'description': f'初始建仓买入 {target_quantity:.4f} 份'
+                        }
+                
+                # 对于不在目标权重中的资产，全部卖出
+                for symbol, position in current_positions.items():
+                    if symbol not in self.target_weights and symbol in current_prices:
+                        price = current_prices[symbol]
+                        sell_quantity = position.quantity
+                        
+                        if sell_quantity > 0:
+                            signals[symbol] = {
+                                'action': 'sell',
+                                'quantity': sell_quantity,
+                                'amount': sell_quantity * price,
+                                'description': f'清仓卖出 {sell_quantity:.4f} 份'
+                            }
+                
+                return signals
+        
+        # 非再平衡日，持有
+        for symbol in current_prices.keys():
+            signals[symbol] = {
+                'action': 'hold',
+                'quantity': 0,
+                'amount': 0,
+                'description': '等待再平衡日'
+            }
+        
+        return signals
+
+class EqualWeightRebalanceStrategy(RebalanceStrategy):
+    """等权重再平衡策略 - 每月将所有资产调整到等权重"""
+    
+    def __init__(self, asset_symbols: List[str], rebalance_day: int = 1):
+        """
+        初始化等权重再平衡策略
+        
+        参数:
+            asset_symbols: 资产代码列表，如 ['510300', '511010', '510500']
+            rebalance_day: 再平衡日（每月第几天）
+        """
+        target_weights = {symbol: 1.0/len(asset_symbols) for symbol in asset_symbols}
+        super().__init__(target_weights, rebalance_day)
+        
+        # 更新策略名称
+        self.name = f"等权重再平衡({', '.join(asset_symbols)})"
+
+# ==============================
+# 4. 多资产回测引擎
+# ==============================
+class MultiAssetBacktestEngine:
+    """多资产回测引擎 - 支持多个资产的回测"""
+    
+    def __init__(self, initial_cash: float = 100000):
+        self.initial_cash = initial_cash
+        self.trade_records = []
+        self.daily_positions = []
+        self.asset_prices = {}
+        
+    def run_backtest(self, strategy: MultiAssetStrategy, 
+                    price_data: Dict[str, pd.DataFrame],
+                    start_date: str = None, 
+                    end_date: str = None,
+                    additional_data: Dict = None) -> Dict:
+        """
+        运行多资产回测
+        
+        参数:
+            strategy: 多资产策略实例
+            price_data: 多个资产的价格数据字典 {symbol: price_dataframe}
+                        每个DataFrame必须包含'close'列，索引为datetime
+            start_date: 回测开始日期 'YYYY-MM-DD'
+            end_date: 回测结束日期 'YYYY-MM-DD'
+            additional_data: 其他需要传递给策略的数据
+        """
+        print(f"\n开始回测策略: {strategy.name}")
+        print("-" * 60)
+        
+        # 1. 准备数据
+        # 对齐所有资产的数据日期
+        common_dates = None
+        aligned_price_data = {}
+        
+        for symbol, df in price_data.items():
+            df = df.copy()
+            if 'close' not in df.columns:
+                raise ValueError(f"资产 {symbol} 的数据必须包含 'close' 列")
+            
+            if start_date:
+                df = df[df.index >= pd.Timestamp(start_date)]
+            if end_date:
+                df = df[df.index <= pd.Timestamp(end_date)]
+            
+            aligned_price_data[symbol] = df
+            
+            if common_dates is None:
+                common_dates = df.index
+            else:
+                common_dates = common_dates.intersection(df.index)
+        
+        if common_dates is None or len(common_dates) == 0:
+            raise ValueError("回测期间没有共同数据")
+        
+        print(f"回测期间: {common_dates[0].date()} 到 {common_dates[-1].date()}")
+        print(f"交易日数: {len(common_dates)} 天")
+        print(f"回测资产: {', '.join(price_data.keys())}")
+        
+        # 2. 初始化状态
+        cash = self.initial_cash
+        positions = {}  # symbol -> Position
+        
+        # 初始化持仓
+        for symbol in price_data.keys():
+            positions[symbol] = Position(
+                asset=AssetInfo(symbol, symbol),
+                quantity=0.0,
+                value=0.0
+            )
+        
+        total_invested = 0.0
+        
+        # 3. 事件循环
+        for date in common_dates:
+            # 获取当日所有资产价格
+            current_prices = {}
+            for symbol, df in aligned_price_data.items():
+                if date in df.index:
+                    current_prices[symbol] = df.loc[date, 'close']
+            
+            # 更新持仓价值
+            for symbol, position in positions.items():
+                if symbol in current_prices:
+                    position.update_value(current_prices[symbol])
+            
+            # 准备策略参数
+            strategy_params = {
+                'is_trading_day': True,
+                'date': date,
+                'current_prices': current_prices,
+                'current_cash': cash,
+                'current_positions': positions.copy()
+            }
+            
+            # 添加额外数据
+            if additional_data and date in additional_data.index:
+                for column, value in additional_data.loc[date].items():
+                    strategy_params[column] = value
+            
+            # 获取交易信号
+            signals = strategy.generate_signals(**strategy_params)
+            
+            # 执行交易
+            for symbol, signal in signals.items():
+                if symbol not in current_prices:
+                    continue
+                    
+                action = signal['action']
+                quantity = signal.get('quantity', 0)
+                amount = signal.get('amount', 0)
+                
+                price = current_prices[symbol]
+                
+                if action == 'buy' and quantity > 0:
+                    # 检查现金是否足够
+                    if cash >= amount:
+                        cash -= amount
+                        positions[symbol].quantity += quantity
+                        positions[symbol].update_value(price)
+                        total_invested += amount
+                        
+                        self.trade_records.append({
+                            'date': date,
+                            'asset': symbol,
+                            'action': 'buy',
+                            'price': price,
+                            'quantity': quantity,
+                            'amount': amount,
+                            'cash': cash,
+                            'description': signal.get('description', '')
+                        })
+                
+                elif action == 'sell' and quantity > 0:
+                    # 检查持仓是否足够
+                    if positions[symbol].quantity >= quantity:
+                        positions[symbol].quantity -= quantity
+                        cash += amount
+                        positions[symbol].update_value(price)
+                        
+                        self.trade_records.append({
+                            'date': date,
+                            'asset': symbol,
+                            'action': 'sell',
+                            'price': price,
+                            'quantity': quantity,
+                            'amount': amount,
+                            'cash': cash,
+                            'description': signal.get('description', '')
+                        })
+            
+            # 记录每日持仓
+            total_position_value = sum(pos.value for pos in positions.values())
+            total_assets = cash + total_position_value
+            
+            daily_record = {
+                'date': date,
+                'cash': cash,
+                'total_assets': total_assets,
+                'total_invested': total_invested
+            }
+            
+            # 记录每个资产的信息
+            for symbol, position in positions.items():
+                daily_record[f'{symbol}_quantity'] = position.quantity
+                daily_record[f'{symbol}_value'] = position.value
+                if symbol in current_prices:
+                    daily_record[f'{symbol}_price'] = current_prices[symbol]
+            
+            self.daily_positions.append(daily_record)
+        
+        # 4. 计算绩效指标
+        performance = self.calculate_performance(common_dates)
+        
+        return {
+            'strategy_name': strategy.name,
+            'trade_records': pd.DataFrame(self.trade_records),
+            'daily_positions': pd.DataFrame(self.daily_positions),
+            'performance': performance,
+            'final_positions': positions
+        }
+    
+    def calculate_performance(self, dates: pd.DatetimeIndex) -> Dict:
+        """计算绩效指标"""
+        if not self.daily_positions:
+            return {}
+        
+        position_df = pd.DataFrame(self.daily_positions)
+        position_df.set_index('date', inplace=True)
+        
+        # 基础指标
+        initial_assets = self.initial_cash
+        final_assets = position_df['total_assets'].iloc[-1]
+        total_invested = position_df['total_invested'].iloc[-1]
+        
+        # 收益率
+        absolute_return = final_assets - total_invested
+        total_return = (final_assets / total_invested - 1) * 100 if total_invested > 0 else 0
+        
+        # 年化收益率
+        days = (dates[-1] - dates[0]).days
+        years = days / 365
+        annual_return = ((final_assets / total_invested) ** (1 / years) - 1) * 100 if total_invested > 0 and years > 0 else 0
+        
+        # 最大回撤
+        position_df['cumulative_max'] = position_df['total_assets'].cummax()
+        position_df['drawdown'] = (position_df['total_assets'] - position_df['cumulative_max']) / position_df['cumulative_max']
+        max_drawdown = position_df['drawdown'].min() * 100 if len(position_df) > 0 else 0
+        
+        # 找到最大回撤期
+        if max_drawdown < 0:
+            max_drawdown_date = position_df['drawdown'].idxmin()
+            max_drawdown_start = position_df.loc[:max_drawdown_date, 'cumulative_max'].idxmax()
+            max_drawdown_days = (max_drawdown_date - max_drawdown_start).days
+        else:
+            max_drawdown_days = 0
+        
+        # 计算波动率（年化）
+        if len(position_df) > 1:
+            daily_returns = position_df['total_assets'].pct_change().dropna()
+            volatility = daily_returns.std() * np.sqrt(252) * 100
+        else:
+            volatility = 0
+        
+        # 夏普比率（假设无风险利率为3%）
+        risk_free_rate = 3.0
+        sharpe_ratio = (annual_return - risk_free_rate) / volatility if volatility > 0 else 0
+        
+        return {
+            'initial_cash': initial_assets,
+            'total_invested': total_invested,
+            'final_assets': final_assets,
+            'absolute_return': absolute_return,
+            'total_return_pct': total_return,
+            'annual_return_pct': annual_return,
+            'max_drawdown_pct': max_drawdown,
+            'max_drawdown_days': max_drawdown_days,
+            'volatility_pct': volatility,
+            'sharpe_ratio': sharpe_ratio,
+            'trade_count': len(self.trade_records),
+            'backtest_days': days
+        }
+    
+    def generate_report(self, backtest_result: Dict):
+        """生成回测报告"""
+        performance = backtest_result['performance']
+        final_positions = backtest_result['final_positions']
+        
+        print("\n" + "="*60)
+        print("📊 多资产回测报告")
+        print("="*60)
+        print(f"策略名称: {backtest_result['strategy_name']}")
+        print(f"回测天数: {performance['backtest_days']} 天 ({performance['backtest_days']/365:.1f} 年)")
+        print(f"交易次数: {performance['trade_count']} 次")
+        print("-"*60)
+        print(f"总投入金额: {performance['total_invested']:,.2f} 元")
+        print(f"最终总资产: {performance['final_assets']:,.2f} 元")
+        print(f"绝对收益: {performance['absolute_return']:,.2f} 元")
+        print(f"总收益率: {performance['total_return_pct']:.2f}%")
+        print(f"年化收益率: {performance['annual_return_pct']:.2f}%")
+        print(f"最大回撤: {performance['max_drawdown_pct']:.2f}% (持续{performance['max_drawdown_days']}天)")
+        print(f"年化波动率: {performance['volatility_pct']:.2f}%")
+        print(f"夏普比率: {performance['sharpe_ratio']:.2f}")
+        
+        print("\n最终持仓:")
+        for symbol, position in final_positions.items():
+            if position.quantity > 0:
+                print(f"  {symbol}: {position.quantity:.4f} 份, 价值 {position.value:,.2f} 元")
+        
+        print("="*60)
+        
+        return performance
+    
+    def visualize(self, backtest_result: Dict):
+        """可视化回测结果"""
+        position_df = backtest_result['daily_positions']
+        position_df.set_index('date', inplace=True)
+        
+        # 提取资产价值列
+        asset_value_cols = [col for col in position_df.columns if col.endswith('_value')]
+        
+        fig, axes = plt.subplots(2, 3, figsize=(18, 12))
+        
+        # 1. 总资产走势
+        axes[0, 0].plot(position_df.index, position_df['total_assets'], label='总资产', linewidth=2, color='blue')
+        axes[0, 0].plot(position_df.index, position_df['total_invested'], label='累计投入', linestyle='--', color='red')
+        axes[0, 0].set_title('总资产走势')
+        axes[0, 0].set_xlabel('日期')
+        axes[0, 0].set_ylabel('金额 (元)')
+        axes[0, 0].legend()
+        axes[0, 0].grid(True, alpha=0.3)
+        
+        # 2. 资产配置占比（堆叠图）
+        if asset_value_cols:
+            asset_values = position_df[asset_value_cols]
+            # 加上现金
+            asset_values_with_cash = asset_values.copy()
+            asset_values_with_cash['现金'] = position_df['cash']
+            
+            # 计算百分比
+            total = asset_values_with_cash.sum(axis=1)
+            percentages = asset_values_with_cash.div(total, axis=0) * 100
+            
+            # 绘制堆叠面积图
+            axes[0, 1].stackplot(percentages.index, percentages.T, 
+                                labels=percentages.columns,
+                                alpha=0.7)
+            axes[0, 1].set_title('资产配置占比 (%)')
+            axes[0, 1].set_xlabel('日期')
+            axes[0, 1].set_ylabel('占比 (%)')
+            axes[0, 1].legend(loc='upper left', fontsize='small')
+            axes[0, 1].grid(True, alpha=0.3)
+        
+        # 3. 各资产价值走势
+        if asset_value_cols:
+            for col in asset_value_cols:
+                asset_name = col.replace('_value', '')
+                axes[0, 2].plot(position_df.index, position_df[col], label=asset_name, alpha=0.7)
+            axes[0, 2].set_title('各资产价值走势')
+            axes[0, 2].set_xlabel('日期')
+            axes[0, 2].set_ylabel('价值 (元)')
+            axes[0, 2].legend()
+            axes[0, 2].grid(True, alpha=0.3)
+        
+        # 4. 收益率曲线
+        position_df['cumulative_return'] = (position_df['total_assets'] / position_df['total_invested'] - 1) * 100
+        axes[1, 0].plot(position_df.index, position_df['cumulative_return'], label='累计收益率', color='red', linewidth=2)
+        axes[1, 0].axhline(y=0, color='black', linestyle='-', alpha=0.3)
+        axes[1, 0].set_title('累计收益率 (%)')
+        axes[1, 0].set_xlabel('日期')
+        axes[1, 0].set_ylabel('收益率 (%)')
+        axes[1, 0].legend()
+        axes[1, 0].grid(True, alpha=0.3)
+        
+        # 5. 回撤曲线
+        axes[1, 1].plot(position_df.index, position_df['drawdown'] * 100, label='回撤', color='purple', linewidth=1)
+        axes[1, 1].fill_between(position_df.index, position_df['drawdown'] * 100, 0, alpha=0.3, color='purple')
+        axes[1, 1].axhline(y=0, color='black', linestyle='-', alpha=0.3)
+        axes[1, 1].set_title('回撤曲线 (%)')
+        axes[1, 1].set_xlabel('日期')
+        axes[1, 1].set_ylabel('回撤 (%)')
+        axes[1, 1].legend()
+        axes[1, 1].grid(True, alpha=0.3)
+        
+        # 6. 月度收益率热力图
+        if len(position_df) > 60:  # 至少有2个月数据
+            monthly_returns = position_df['total_assets'].resample('M').last().pct_change() * 100
+            monthly_returns_df = pd.DataFrame({
+                '年': monthly_returns.index.year,
+                '月': monthly_returns.index.month,
+                '收益率': monthly_returns.values
+            })
+            
+            # 创建数据透视表
+            pivot_table = monthly_returns_df.pivot_table(
+                index='年', columns='月', values='收益率', aggfunc='sum'
+            )
+            
+            # 重命名月份
+            month_names = ['1月', '2月', '3月', '4月', '5月', '6月', 
+                          '7月', '8月', '9月', '10月', '11月', '12月']
+            pivot_table.columns = month_names[:len(pivot_table.columns)]
+            
+            # 绘制热力图
+            im = axes[1, 2].imshow(pivot_table.values, cmap='RdYlGn', aspect='auto')
+            axes[1, 2].set_title('月度收益率热力图 (%)')
+            axes[1, 2].set_xlabel('月份')
+            axes[1, 2].set_ylabel('年份')
+            axes[1, 2].set_xticks(range(len(pivot_table.columns)))
+            axes[1, 2].set_xticklabels(pivot_table.columns)
+            axes[1, 2].set_yticks(range(len(pivot_table.index)))
+            axes[1, 2].set_yticklabels(pivot_table.index)
+            
+            # 添加颜色条
+            plt.colorbar(im, ax=axes[1, 2])
+        else:
+            axes[1, 2].text(0.5, 0.5, '数据不足生成热力图', 
+                           ha='center', va='center', transform=axes[1, 2].transAxes)
+            axes[1, 2].set_title('月度收益率热力图')
+        
+        plt.suptitle(f'{backtest_result["strategy_name"]} 回测结果', fontsize=16, fontweight='bold')
+        plt.tight_layout()
+        plt.show()
+
+# ==============================
+# 5. 数据工具
+# ==============================
+class DataTools:
+    """数据获取工具类"""
+    
+    @staticmethod
+    def generate_mock_multi_asset_data(start_date: str = "2018-01-01", 
+                                      end_date: str = "2023-12-31",
+                                      asset_symbols: List[str] = None) -> Dict[str, pd.DataFrame]:
+        """生成模拟的多资产价格数据"""
+        if asset_symbols is None:
+            asset_symbols = ['510300', '511010', '510500']
+        
+        date_range = pd.date_range(start=start_date, end=end_date, freq='D')
+        trading_days = [d for d in date_range if d.weekday() < 5]
+        
+        np.random.seed(42)
+        n = len(trading_days)
+        
+        price_data = {}
+        
+        for i, symbol in enumerate(asset_symbols):
+            # 为每个资产生成不同的价格序列
+            time = np.arange(n)
+            
+            # 不同的趋势参数
+            trend_params = {
+                '510300': (3.0, 0.0008),  # 股票ETF，增长较快
+                '511010': (1.0, 0.0001),  # 债券ETF，增长较慢
+                '510500': (2.5, 0.0006),  # 另一股票ETF
+                '510050': (2.8, 0.0007),  # 上证50ETF
+            }
+            
+            base, slope = trend_params.get(symbol, (2.5, 0.0005))
+            trend = base + slope * time
+            
+            # 不同的波动性
+            volatility_params = {
+                '510300': 0.025,
+                '511010': 0.01,
+                '510500': 0.03,
+                '510050': 0.02,
+            }
+            volatility = volatility_params.get(symbol, 0.02)
+            
+            # 随机波动
+            noise = np.random.randn(n) * volatility
+            
+            # 相关性模拟
+            correlation = 0.3 if symbol.startswith('51') and symbol != '511010' else -0.1
+            if i > 0:
+                # 使资产之间有一定相关性
+                noise = correlation * list(price_data.values())[0]['close'].pct_change().fillna(0).values + (1 - abs(correlation)) * noise
+            
+            # 合成价格
+            price = trend + noise
+            price = price.cumsum() + base
+            
+            # 确保价格为正
+            price = np.abs(price)
+            
+            # 创建DataFrame
+            df = pd.DataFrame({
+                'open': price * 0.99,
+                'high': price * 1.02,
+                'low': price * 0.98,
+                'close': price,
+                'volume': np.random.randint(1000000, 10000000, n)
+            }, index=trading_days)
+            
+            price_data[symbol] = df
+        
+        return price_data
+
+# ==============================
+# 6. 使用示例
+# ==============================
+if __name__ == "__main__":
+    print("="*60)
+    print("多资产策略回测框架演示")
+    print("="*60)
+    
+    # 1. 准备模拟数据
+    print("\n1. 准备模拟数据...")
+    data_tools = DataTools()
+    
+    # 定义资产
+    asset_symbols = ['510300', '511010', '510500']  # 沪深300ETF, 国债ETF, 中证500ETF
+    price_data = data_tools.generate_mock_multi_asset_data(
+        start_date="2019-01-01",
+        end_date="2023-12-31",
+        asset_symbols=asset_symbols
+    )
+    
+    print(f"资产数量: {len(price_data)}")
+    for symbol, df in price_data.items():
+        print(f"  {symbol}: {len(df)} 条记录, {df.index[0].date()} 到 {df.index[-1].date()}")
+    
+    # 2. 创建回测引擎
+    print("\n2. 创建回测引擎...")
+    backtester = MultiAssetBacktestEngine(initial_cash=50000)
+    
+    # 3. 测试多资产定时定额策略
+    print("\n3. 测试多资产定时定额策略...")
+    regular_strategy = RegularInvestmentStrategy(monthly_investment=3000, investment_day=15)
+    
+    result1 = backtester.run_backtest(
+        strategy=regular_strategy,
+        price_data=price_data,
+        start_date="2020-01-01",
+        end_date="2023-06-30"
+    )
+    
+    backtester.generate_report(result1)
+    
+    # 4. 测试等权重再平衡策略
+    print("\n4. 测试等权重再平衡策略...")
+    rebalance_strategy = EqualWeightRebalanceStrategy(
+        asset_symbols=asset_symbols,
+        rebalance_day=1
+    )
+    
+    result2 = backtester.run_backtest(
+        strategy=rebalance_strategy,
+        price_data=price_data,
+        start_date="2020-01-01",
+        end_date="2023-06-30"
+    )
+    
+    backtester.generate_report(result2)
+    
+    # 5. 可视化
+    print("\n5. 可视化等权重再平衡策略结果...")
+    backtester.visualize(result2)
+    
+    # 6. 策略对比
+    print("\n6. 策略对比:")
+    print("-"*80)
+    print(f"{'策略':<25} {'总收益率%':<12} {'年化收益率%':<12} {'最大回撤%':<10} {'夏普比率':<10} {'交易次数':<8}")
+    print("-"*80)
+    
+    strategy_results = [
+        ("多资产定时定额", result1['performance']),
+        ("等权重再平衡", result2['performance'])
+    ]
+    
+    for name, perf in strategy_results:
+        print(f"{name:<25} {perf['total_return_pct']:>11.2f}% "
+              f"{perf['annual_return_pct']:>11.2f}% "
+              f"{perf['max_drawdown_pct']:>9.2f}% "
+              f"{perf['sharpe_ratio']:>9.2f} "
+              f"{perf['trade_count']:>8}")
+    
+    print("="*80)
+    
+    # 7. 测试自定义权重再平衡策略
+    print("\n7. 测试自定义权重再平衡策略...")
+    custom_rebalance_strategy = RebalanceStrategy(
+        target_weights={'510300': 0.6, '511010': 0.4},  # 60%股票, 40%债券
+        rebalance_day=1
+    )
+    
+    result3 = backtester.run_backtest(
+        strategy=custom_rebalance_strategy,
+        price_data=price_data,
+        start_date="2020-01-01",
+        end_date="2023-06-30"
+    )
+    
+    backtester.generate_report(result3)
+    
+    # 8. 查看交易记录
+    print("\n8. 查看等权重再平衡策略的交易记录:")
+    trade_df = result2['trade_records']
+    if not trade_df.empty:
+        print(f"总交易次数: {len(trade_df)}")
+        print("前10次交易记录:")
+        print(trade_df.head(10))
+    else:
+        print("没有交易记录")
