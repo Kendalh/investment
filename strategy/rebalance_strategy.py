@@ -49,65 +49,29 @@ class RebalanceStrategy(MultiAssetStrategy):
         
         trading_days = kwargs.get('trading_days')
         
-        # 检查是否有交易日信息
-        if not trading_days:
-            # 如果没有交易日信息，回退到原始逻辑
-            is_trading_day = kwargs.get('is_trading_day', True)
-            if not is_trading_day:
-                return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '非交易日'} 
-                       for symbol in current_prices.keys()}
+        # 检查是否是交易日
+        is_trading_day = kwargs.get('is_trading_day', True)
+        if not is_trading_day:
+            return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '非交易日'} 
+                   for symbol in current_prices.keys()}
         
-        # 计算距离上次再平衡的时间（月数）
-        months_since_rebalance = 0
+        # 简化逻辑：从上次再平衡开始，每rebalance_cycle_months个月的第day_of_period个交易日再平衡
         if self.last_rebalanced_date:
+            # 计算距离上次再平衡的月数
             months_since_rebalance = (date.year - self.last_rebalanced_date.year) * 12 + \
                                    (date.month - self.last_rebalanced_date.month)
-        else:
-            # 如果是第一次运行，计算从某个基准开始的月数
-            # 这里我们使用策略初始化的月份作为基准
-            months_since_rebalance = (date.year - 2020) * 12 + (date.month - 1)  # 假设基准是2020年1月
-        
-        # 检查是否到了再平衡周期
-        if months_since_rebalance % self.rebalance_cycle_months != 0:
-            return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '等待再平衡周期'} 
-                   for symbol in current_prices.keys()}
-
-        # 使用TradingDays类获取当前周期内的第day_of_period个交易日
-        # 找到当前周期（从上次再平衡开始的rebalance_cycle_months个月）内的所有交易日
-        if self.last_rebalanced_date:
-            # 从上次再平衡月份开始
-            start_month = self.last_rebalanced_date.month
-            start_year = self.last_rebalanced_date.year
-        else:
-            # 从当前月份开始
-            start_month = date.month
-            start_year = date.year
-        
-        # 计算周期结束的年月
-        total_months = start_month + self.rebalance_cycle_months - 1
-        end_year = start_year + (total_months - 1) // 12
-        end_month = ((total_months - 1) % 12) + 1
-        
-        # 获取周期内的所有交易日
-        period_trading_days = []
-        
-        # 遍历周期内每个月份
-        current_year = start_year
-        current_month = start_month
-        
-        while (current_year < end_year or (current_year == end_year and current_month <= end_month)):
-            month_trading_days = trading_days.get_trading_days_in_month(current_year, current_month)
-            period_trading_days.extend(month_trading_days)
             
-            # 移动到下一个月
-            current_month += 1
-            if current_month > 12:
-                current_month = 1
-                current_year += 1
+            # 检查是否到了再平衡周期
+            if months_since_rebalance < self.rebalance_cycle_months:
+                return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '等待再平衡周期'} 
+                       for symbol in current_prices.keys()}
         
-        # 检查今天是否是周期内第day_of_period个交易日
-        if len(period_trading_days) >= self.day_of_period:
-            target_trading_day = period_trading_days[self.day_of_period - 1]  # 索引从0开始
+        # 获取当前月份的所有交易日
+        month_trading_days = trading_days.get_trading_days_in_month(date.year, date.month)
+        
+        # 检查今天是否是本月第day_of_period个交易日
+        if len(month_trading_days) >= self.day_of_period:
+            target_trading_day = month_trading_days[self.day_of_period - 1]
             if date.date() == target_trading_day:
                 # 执行再平衡
                 return self._execute_rebalance(current_prices, current_cash, current_positions, date)
@@ -197,32 +161,17 @@ class RebalanceStrategy(MultiAssetStrategy):
                     'description': f'资产 {asset_code} 无价格数据'
                 }
         
-        # 检查是否有不在目标权重中的资产，需要清仓
-        for symbol in current_positions.keys():
-            if symbol not in self.target_weights and symbol in current_prices:
-                current_position = current_positions[symbol]
-                if current_position.quantity > 0:
-                    price = current_prices[symbol]
-                    sell_amount = current_position.quantity * price
-                    
-                    signals[symbol] = {
-                        'action': 'sell',
-                        'quantity': current_position.quantity,
-                        'amount': sell_amount,
-                        'description': f'清仓卖出 {current_position.quantity:.4f} 份'
-                    }
-        
-        # 为不在目标权重中但有价格数据的资产添加hold信号
-        for symbol in current_prices.keys():
-            if symbol not in signals:
-                signals[symbol] = {
-                    'action': 'hold',
-                    'quantity': 0,
-                    'amount': 0,
-                    'description': '非目标资产'
-                }
         
         # 打印再平衡信息
+        self._print_rebalance_info(date, signals, before_weights)
+        
+        # 更新再平衡日期
+        self.last_rebalanced_date = datetime(date.year, date.month, date.day)
+        
+        return signals
+
+    def _print_rebalance_info(self, date: datetime, signals: Dict[str, Dict], before_weights: Dict[str, float]):
+        """打印再平衡信息"""
         buy_info = []
         sell_info = []
         for symbol, signal in signals.items():
@@ -248,8 +197,3 @@ class RebalanceStrategy(MultiAssetStrategy):
             output_parts.append(','.join(weight_info))
         
         print(' '.join(output_parts))
-        
-        # 更新再平衡日期
-        self.last_rebalanced_date = datetime(date.year, date.month, date.day)
-        
-        return signals
