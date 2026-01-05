@@ -59,6 +59,14 @@ class MonthlyInvestmentStrategy(MultiAssetStrategy):
         # 使用TradingDays类获取本月第day_of_month个交易日
         target_trading_day = trading_days.get_nth_trading_day_in_month(date.year, date.month, self.day_of_month)
         
+        # 如果目标交易日不存在（数据不完整），使用该月最接近的交易日
+        if target_trading_day is None:
+            # 获取该月的所有交易日
+            month_trading_days = trading_days.get_trading_days_in_month(date.year, date.month)
+            if month_trading_days:
+                # 使用该月的第一个交易日作为替代
+                target_trading_day = month_trading_days[0]
+        
         if target_trading_day and date.date() == target_trading_day:
             # 执行投资
             self.last_invested_month = current_month

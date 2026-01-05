@@ -60,6 +60,14 @@ class WeeklyInvestmentStrategy(MultiAssetStrategy):
         # 使用TradingDays类获取本周第day_of_week个交易日
         target_trading_day = trading_days.get_nth_trading_day_in_week(date.year, date.isocalendar()[1], self.day_of_week)
         
+        # 如果目标交易日不存在（数据不完整），使用该周最接近的交易日
+        if target_trading_day is None:
+            # 获取该周的所有交易日
+            week_trading_days = trading_days.get_trading_days_in_week(date.year, date.isocalendar()[1])
+            if week_trading_days:
+                # 使用该周的第一个交易日作为替代
+                target_trading_day = week_trading_days[0]
+        
         if target_trading_day and date.date() == target_trading_day:
             # 执行投资
             self.last_invested_week = current_week

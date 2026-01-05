@@ -52,6 +52,9 @@ class CombinedInvestmentStrategy(MultiAssetStrategy):
             f"组合策略(定投:第{investment_day}日{investment_total}元{investment_assets}, "
             f"再平衡:每{rebalance_cycle_months}个月第{rebalance_day}日{rebalance_assets})"
         )
+        
+        # 标记是否已经执行过第一次定投
+        self.has_first_investment = False
     
     def generate_signals(self, date: datetime, 
                         current_prices: Dict[str, float], 
@@ -60,7 +63,7 @@ class CombinedInvestmentStrategy(MultiAssetStrategy):
                         **kwargs) -> Dict[str, Dict]:
         """
         生成组合策略信号
-        逻辑：根据交易日类型决定执行哪个子策略
+        逻辑：先执行定投，再执行再平衡
         """
         trading_days = kwargs.get('trading_days')
         
@@ -72,7 +75,7 @@ class CombinedInvestmentStrategy(MultiAssetStrategy):
                 return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '非交易日'} 
                        for symbol in current_prices.keys()}
         
-        # 分别检查是否为再平衡日和定投日
+        # 检查是否是再平衡日
         rebalance_result = self.rebalance_strategy.generate_signals(
             date, current_prices, current_cash, current_positions, **kwargs
         )
@@ -81,11 +84,54 @@ class CombinedInvestmentStrategy(MultiAssetStrategy):
         has_rebalance_action = any(signal['action'] != 'hold' for signal in rebalance_result.values())
         
         if has_rebalance_action:
-            # 如果是再平衡日，返回再平衡信号
-            return rebalance_result
+            # 如果是再平衡日，检查本月是否已经执行过定投
+            current_month = date.strftime('%Y-%m')
+            if self.monthly_strategy.last_invested_month == current_month:
+                # 本月已经执行过定投，只执行再平衡
+                return rebalance_result
+            else:
+                # 本月还没有执行定投，先执行定投，再执行再平衡
+                investment_result = self.monthly_strategy.generate_signals(
+                    date, current_prices, current_cash, current_positions, **kwargs
+                )
+                
+                # 检查定投策略是否在该日有操作
+                has_investment_action = any(signal['action'] != 'hold' for signal in investment_result.values())
+                
+                if has_investment_action:
+                    # 如果执行了定投，标记已经执行过第一次定投
+                    self.has_first_investment = True
+                
+                # 合并定投和再平衡信号
+                combined_signals = {}
+                
+                # 先添加定投信号
+                for symbol, signal in investment_result.items():
+                    if signal['action'] != 'hold':
+                        combined_signals[symbol] = signal
+                
+                # 再添加再平衡信号（定投信号会被再平衡信号覆盖）
+                for symbol, signal in rebalance_result.items():
+                    if signal['action'] != 'hold':
+                        combined_signals[symbol] = signal
+                
+                # 如果没有任何操作，返回hold
+                if not combined_signals:
+                    return {symbol: {'action': 'hold', 'quantity': 0, 'amount': 0, 'description': '无操作'} 
+                           for symbol in current_prices.keys()}
+                
+                return combined_signals
         else:
             # 如果不是再平衡日，执行定投策略
             investment_result = self.monthly_strategy.generate_signals(
                 date, current_prices, current_cash, current_positions, **kwargs
             )
+            
+            # 检查定投策略是否在该日有操作
+            has_investment_action = any(signal['action'] != 'hold' for signal in investment_result.values())
+            
+            if has_investment_action:
+                # 如果执行了定投，标记已经执行过第一次定投
+                self.has_first_investment = True
+            
             return investment_result

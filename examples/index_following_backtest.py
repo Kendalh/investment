@@ -1,6 +1,11 @@
 """
 指数定投跟随性测试
-随机从2015-2025年间取出3-5年的时间段NUM_RANDOM_PERIODS次，测试沪深300按月定投和中证500按周定投的指数跟随情况
+随机从2015-2025年间取出3-5年的时间段NUM_RANDOM_PERIODS次，测试4种定投策略的指数跟随和收益情况：
+1. 每月第一个交易日定投沪深300
+2. 每周第一个交易日定投中证500
+3. 每月第一个交易日定投中证500
+4. 每周第一个交易日定投沪深300
+
 使用reporting.py中的方法打印结果
 """
 import sys
@@ -18,15 +23,17 @@ from strategy.weekly_investment_strategy import WeeklyInvestmentStrategy
 from backtest.reporting import Reporting
 
 # 全局变量：随机时间段测试次数
-NUM_RANDOM_PERIODS = 2
+NUM_RANDOM_PERIODS = 6
 
 
 def run_index_following_test():
     """
     运行指数定投跟随性测试
-    从2015-2025年间随机选择NUM_RANDOM_PERIODS次3-5年的时间段，测试：
+    从2015-2025年间随机选择NUM_RANDOM_PERIODS次3-5年的时间段，测试4种定投策略：
     1. 每月第一个交易日定投沪深300
     2. 每周第一个交易日定投中证500
+    3. 每月第一个交易日定投中证500
+    4. 每周第一个交易日定投沪深300
     分别打印每次的定投策略和对应指数的performance表现
     """
     print(f"开始指数定投跟随性测试 ({NUM_RANDOM_PERIODS}次随机时间段)...")
@@ -59,9 +66,12 @@ def run_index_following_test():
     
     all_results = []
     
-    # 存储每次测试的差异数据
-    monthly_csi300_diffs = []  # 每月定投沪深300 vs 沪深300指数的差异
-    weekly_csi500_diffs = []  # 每周定投中证500 vs 中证500指数的差异
+    # 存储每次测试的验证结果（用于计算平均相关性）
+    # 4种策略：月投沪深300、周投中证500、周投沪深300、月投中证500
+    monthly_csi300_correlations = []  # 每月定投沪深300的相关性
+    weekly_csi500_correlations = []   # 每周定投中证500的相关性
+    weekly_csi300_correlations = []    # 每周定投沪深300的相关性
+    monthly_csi500_correlations = []  # 每月定投中证500的相关性
     
     for i in range(NUM_RANDOM_PERIODS):
         print(f"\n--- 第 {i+1} 次测试 ---")
@@ -90,15 +100,7 @@ def run_index_following_test():
                 price_data[symbol] = df_filtered
             else:
                 print(f"⚠️  {symbol} 在时间段 {start_date} 到 {end_date} 内没有数据")
-                # 使用最近的数据填充
-                df_before = df[df.index < pd.Timestamp(start_date)]
-                if len(df_before) > 0:
-                    last_date = df_before.index[-1]
-                    df_filtered = df[df.index >= last_date].copy()
-                    if len(df_filtered) > 0:
-                        price_data[symbol] = df_filtered
-                else:
-                    print(f"❌ 无法为 {symbol} 找到数据")
+                continue
         
         if len(price_data) == 0:
             print(f"❌ 该时间段没有可用数据，跳过此次测试")
@@ -118,51 +120,86 @@ def run_index_following_test():
             print(f"  最大回撤: {perf['max_drawdown_pct']:.2f}%")
         
         # 设置回测参数
-        initial_cash = 100000  # 初始资金10万
+        # 初始资金需要足够覆盖所有定投
+        # 月定投每月5000元 × 48个月 = 240,000元
+        # 周定投每周1200元 × 203周 = 243,600元
+        # 设置初始资金为30万元，足够覆盖所有定投
+        initial_cash = 300000  # 初始资金30万
         
-        # 每月定投沪深300策略
-        print(f"\n运行每月定投沪深300策略...")
-        monthly_strategy = MonthlyInvestmentStrategy(
-            investment_plan=[('000300', 5000)],  # 每月定投5000元沪深300
-            day_of_month=1  # 每月第1个交易日
-        )
+        # 定义4种定投策略
+        strategies = [
+            {
+                'name': '每月定投沪深300',
+                'target_symbol': '000300',
+                'strategy': MonthlyInvestmentStrategy(
+                    investment_plan=[('000300', 5000)],  # 每月定投5000元沪深300
+                    day_of_month=1  # 每月第1个交易日
+                )
+            },
+            {
+                'name': '每周定投中证500',
+                'target_symbol': '000905',
+                'strategy': WeeklyInvestmentStrategy(
+                    investment_plan=[('000905', 1200)],  # 每周定投1200元中证500 (约每月5000元)
+                    day_of_week=1  # 每周第一个交易日
+                )
+            },
+            {
+                'name': '每周定投沪深300',
+                'target_symbol': '000300',
+                'strategy': WeeklyInvestmentStrategy(
+                    investment_plan=[('000300', 1200)],  # 每周定投1200元沪深300 (约每月5000元)
+                    day_of_week=1  # 每周第一个交易日
+                )
+            },
+            {
+                'name': '每月定投中证500',
+                'target_symbol': '000905',
+                'strategy': MonthlyInvestmentStrategy(
+                    investment_plan=[('000905', 5000)],  # 每月定投5000元中证500
+                    day_of_month=1  # 每月第1个交易日
+                )
+            }
+        ]
         
-        monthly_engine = MultiAssetBacktestEngine(initial_cash=initial_cash)
-        monthly_result = monthly_engine.run_backtest(
-            strategy=monthly_strategy,
-            price_data=price_data,
-            start_date=start_date,
-            end_date=end_date
-        )
-        
-        # 显示每月定投策略表现（使用Reporting类）
-        print(f"\n每月定投沪深300策略表现:")
-        Reporting.generate_strategy_report(monthly_result)
-        
-        # 每周定投中证500策略
-        print(f"\n运行每周定投中证500策略...")
-        weekly_strategy = WeeklyInvestmentStrategy(
-            investment_plan=[('000905', 1200)],  # 每周定投1200元中证500 (约每月5000元)
-            day_of_week=1  # 每周第一个交易日
-        )
-        
-        weekly_engine = MultiAssetBacktestEngine(initial_cash=initial_cash)
-        weekly_result = weekly_engine.run_backtest(
-            strategy=weekly_strategy,
-            price_data=price_data,
-            start_date=start_date,
-            end_date=end_date
-        )
-        
-        # 显示每周定投策略表现（使用Reporting类）
-        print(f"\n每周定投中证500策略表现:")
-        Reporting.generate_strategy_report(weekly_result)
+        # 运行所有策略
+        strategy_results = {}
+        for strategy_info in strategies:
+            strategy_name = strategy_info['name']
+            target_symbol = strategy_info['target_symbol']
+            strategy = strategy_info['strategy']
+            
+            print(f"\n运行{strategy_name}策略...")
+            engine = MultiAssetBacktestEngine(initial_cash=initial_cash)
+            result = engine.run_backtest(
+                strategy=strategy,
+                price_data=price_data,
+                start_date=start_date,
+                end_date=end_date
+            )
+            
+            # 显示策略表现
+            print(f"\n{strategy_name}策略表现:")
+            Reporting.generate_strategy_report(result)
+            
+            # 验证指数跟随性
+            verification = MultiAssetBacktestEngine.verify_index_following(
+                backtest_result=result,
+                price_data=price_data,
+                target_symbol=target_symbol
+            )
+            
+            strategy_results[strategy_name] = {
+                'result': result,
+                'verification': verification,
+                'target_symbol': target_symbol
+            }
         
         # 生成对比报告
         print(f"\n时间段 {start_date} 到 {end_date} 的对比报告:")
         strategy_performances = {
-            monthly_result['strategy_name']: monthly_result['performance'],
-            weekly_result['strategy_name']: weekly_result['performance']
+            name: data['result']['performance'] 
+            for name, data in strategy_results.items()
         }
         
         # 生成比较报告
@@ -171,72 +208,88 @@ def run_index_following_test():
             asset_performances=index_performance
         )
         
-        # 计算并记录差异数据
-        monthly_perf = monthly_result['performance']
-        weekly_perf = weekly_result['performance']
-        
-        # 每月定投沪深300 vs 沪深300指数的差异
-        if '000300' in index_performance:
-            csi300_index = index_performance['000300']
-            monthly_csi300_diff = {
-                'total_return_diff': monthly_perf['total_return_pct'] - csi300_index['total_return_pct'],
-                'annual_return_diff': monthly_perf['annual_return_pct'] - csi300_index['annual_return_pct'],
-                'sharpe_ratio_diff': monthly_perf['sharpe_ratio'] - csi300_index['sharpe_ratio'],
-                'max_drawdown_diff': monthly_perf['max_drawdown_pct'] - csi300_index['max_drawdown_pct']
-            }
-            monthly_csi300_diffs.append(monthly_csi300_diff)
-        
-        # 每周定投中证500 vs 中证500指数的差异
-        if '000905' in index_performance:
-            csi500_index = index_performance['000905']
-            weekly_csi500_diff = {
-                'total_return_diff': weekly_perf['total_return_pct'] - csi500_index['total_return_pct'],
-                'annual_return_diff': weekly_perf['annual_return_pct'] - csi500_index['annual_return_pct'],
-                'sharpe_ratio_diff': weekly_perf['sharpe_ratio'] - csi500_index['sharpe_ratio'],
-                'max_drawdown_diff': weekly_perf['max_drawdown_pct'] - csi500_index['max_drawdown_pct']
-            }
-            weekly_csi500_diffs.append(weekly_csi500_diff)
+        # 记录相关性数据
+        for strategy_name, data in strategy_results.items():
+            verification = data['verification']
+            correlation = verification.get('correlation', 0)
+            
+            if strategy_name == '每月定投沪深300':
+                monthly_csi300_correlations.append(correlation)
+            elif strategy_name == '每周定投中证500':
+                weekly_csi500_correlations.append(correlation)
+            elif strategy_name == '每周定投沪深300':
+                weekly_csi300_correlations.append(correlation)
+            elif strategy_name == '每月定投中证500':
+                monthly_csi500_correlations.append(correlation)
         
         # 存储结果
         all_results.append({
             'period': f'{start_date} to {end_date}',
             'index_performance': index_performance,
-            'monthly_result': monthly_result,
-            'weekly_result': weekly_result
+            'strategy_results': strategy_results
         })
     
-    # 计算平均差异
+    # 计算平均相关性
     print(f"\n\n{'='*80}")
-    print("平均差异分析:")
+    print("平均相关性分析:")
     print(f"{'='*80}")
     
-    if monthly_csi300_diffs:
-        avg_monthly_csi300 = {
-            'total_return_diff': np.mean([d['total_return_diff'] for d in monthly_csi300_diffs]),
-            'annual_return_diff': np.mean([d['annual_return_diff'] for d in monthly_csi300_diffs]),
-            'sharpe_ratio_diff': np.mean([d['sharpe_ratio_diff'] for d in monthly_csi300_diffs]),
-            'max_drawdown_diff': np.mean([d['max_drawdown_diff'] for d in monthly_csi300_diffs])
-        }
-        
-        print(f"\n每月定投沪深300 vs 沪深300指数平均差异 (基于{len(monthly_csi300_diffs)}次测试):")
-        print(f"  总收益率差异: {avg_monthly_csi300['total_return_diff']:.2f}%")
-        print(f"  年化收益率差异: {avg_monthly_csi300['annual_return_diff']:.2f}%")
-        print(f"  夏普比率差异: {avg_monthly_csi300['sharpe_ratio_diff']:.2f}")
-        print(f"  最大回撤差异: {avg_monthly_csi300['max_drawdown_diff']:.2f}%")
+    if monthly_csi300_correlations:
+        avg_correlation = np.mean(monthly_csi300_correlations)
+        std_correlation = np.std(monthly_csi300_correlations)
+        print(f"\n每月定投沪深300 vs 沪深300指数平均相关性 (基于{len(monthly_csi300_correlations)}次测试):")
+        print(f"  平均相关性: {avg_correlation:.4f}")
+        print(f"  标准差: {std_correlation:.4f}")
+        print(f"  最小值: {min(monthly_csi300_correlations):.4f}")
+        print(f"  最大值: {max(monthly_csi300_correlations):.4f}")
     
-    if weekly_csi500_diffs:
-        avg_weekly_csi500 = {
-            'total_return_diff': np.mean([d['total_return_diff'] for d in weekly_csi500_diffs]),
-            'annual_return_diff': np.mean([d['annual_return_diff'] for d in weekly_csi500_diffs]),
-            'sharpe_ratio_diff': np.mean([d['sharpe_ratio_diff'] for d in weekly_csi500_diffs]),
-            'max_drawdown_diff': np.mean([d['max_drawdown_diff'] for d in weekly_csi500_diffs])
-        }
-        
-        print(f"\n每周定投中证500 vs 中证500指数平均差异 (基于{len(weekly_csi500_diffs)}次测试):")
-        print(f"  总收益率差异: {avg_weekly_csi500['total_return_diff']:.2f}%")
-        print(f"  年化收益率差异: {avg_weekly_csi500['annual_return_diff']:.2f}%")
-        print(f"  夏普比率差异: {avg_weekly_csi500['sharpe_ratio_diff']:.2f}")
-        print(f"  最大回撤差异: {avg_weekly_csi500['max_drawdown_diff']:.2f}%")
+    if weekly_csi500_correlations:
+        avg_correlation = np.mean(weekly_csi500_correlations)
+        std_correlation = np.std(weekly_csi500_correlations)
+        print(f"\n每周定投中证500 vs 中证500指数平均相关性 (基于{len(weekly_csi500_correlations)}次测试):")
+        print(f"  平均相关性: {avg_correlation:.4f}")
+        print(f"  标准差: {std_correlation:.4f}")
+        print(f"  最小值: {min(weekly_csi500_correlations):.4f}")
+        print(f"  最大值: {max(weekly_csi500_correlations):.4f}")
+    
+    if weekly_csi300_correlations:
+        avg_correlation = np.mean(weekly_csi300_correlations)
+        std_correlation = np.std(weekly_csi300_correlations)
+        print(f"\n每周定投沪深300 vs 沪深300指数平均相关性 (基于{len(weekly_csi300_correlations)}次测试):")
+        print(f"  平均相关性: {avg_correlation:.4f}")
+        print(f"  标准差: {std_correlation:.4f}")
+        print(f"  最小值: {min(weekly_csi300_correlations):.4f}")
+        print(f"  最大值: {max(weekly_csi300_correlations):.4f}")
+    
+    if monthly_csi500_correlations:
+        avg_correlation = np.mean(monthly_csi500_correlations)
+        std_correlation = np.std(monthly_csi500_correlations)
+        print(f"\n每月定投中证500 vs 中证500指数平均相关性 (基于{len(monthly_csi500_correlations)}次测试):")
+        print(f"  平均相关性: {avg_correlation:.4f}")
+        print(f"  标准差: {std_correlation:.4f}")
+        print(f"  最小值: {min(monthly_csi500_correlations):.4f}")
+        print(f"  最大值: {max(monthly_csi500_correlations):.4f}")
+     
+    # 汇总对比
+    print(f"\n\n{'='*80}")
+    print("4种策略平均相关性汇总:")
+    print(f"{'='*80}")
+    print(f"{'策略':<20} {'平均相关性':<15} {'标准差':<15} {'测试次数':<10}")
+    print(f"{'-'*80}")
+    
+    if monthly_csi300_correlations:
+        print(f"{'每月定投沪深300':<20} {np.mean(monthly_csi300_correlations):<15.4f} {np.std(monthly_csi300_correlations):<15.4f} {len(monthly_csi300_correlations):<10}")
+    
+    if weekly_csi500_correlations:
+        print(f"{'每周定投中证500':<20} {np.mean(weekly_csi500_correlations):<15.4f} {np.std(weekly_csi500_correlations):<15.4f} {len(weekly_csi500_correlations):<10}")
+    
+    if weekly_csi300_correlations:
+        print(f"{'每周定投沪深300':<20} {np.mean(weekly_csi300_correlations):<15.4f} {np.std(weekly_csi300_correlations):<15.4f} {len(weekly_csi300_correlations):<10}")
+    
+    if monthly_csi500_correlations:
+        print(f"{'每月定投中证500':<20} {np.mean(monthly_csi500_correlations):<15.4f} {np.std(monthly_csi500_correlations):<15.4f} {len(monthly_csi500_correlations):<10}")
+     
+    print(f"{'='*80}")
     
     print(f"\n\n完成{NUM_RANDOM_PERIODS}次随机时间段测试！共成功运行 {len(all_results)} 次")
     

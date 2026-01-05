@@ -2,18 +2,11 @@ import pandas as pd
 import numpy as np
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Any
-import matplotlib.pyplot as plt
 from dataclasses import dataclass, field
-import matplotlib.dates as mdates
 
 # 导入交易日管理类和报告类
 from .trading_days import TradingDays
 from .reporting import Reporting
-
-# 设置中文显示
-# 尝试多种中文字体以确保兼容性
-plt.rcParams['font.sans-serif'] = ['Arial Unicode MS', 'SimHei', 'DejaVu Sans', 'Songti SC', 'Kaiti SC', 'Fangsong SC', 'Heiti SC', 'Microsoft YaHei', 'WenQuanYi Micro Hei']
-plt.rcParams['axes.unicode_minus'] = False
 
 # ==============================
 # 1. 数据结构定义
@@ -222,10 +215,14 @@ class MultiAssetBacktestEngine:
         # 4. 计算绩效指标
         performance = self.calculate_performance(common_dates)
         
+        # 准备返回的daily_positions DataFrame，设置日期索引
+        daily_positions_df = pd.DataFrame(self.daily_positions)
+        daily_positions_df.set_index('date', inplace=True)
+        
         return {
             'strategy_name': strategy.name,
             'trade_records': pd.DataFrame(self.trade_records),
-            'daily_positions': pd.DataFrame(self.daily_positions),
+            'daily_positions': daily_positions_df,
             'performance': performance,
             'final_positions': positions
         }
@@ -242,8 +239,14 @@ class MultiAssetBacktestEngine:
         initial_assets = self.initial_cash
         final_assets = position_df['total_assets'].iloc[-1]
         total_invested = position_df['total_invested'].iloc[-1]
+        final_cash = position_df['cash'].iloc[-1]
         
-        # 收益率
+        # 计算投资部分的最终价值（持仓价值）
+        final_position_value = final_assets - final_cash
+        
+        # 收益率计算：
+        # 定投策略的收益率应该考虑总资产的收益（包括持仓价值和剩余现金）
+        # 总收益率 = (最终总资产 - 总投入) / 总投入
         absolute_return = final_assets - total_invested
         total_return = (final_assets / total_invested - 1) * 100 if total_invested > 0 else 0
         
@@ -262,9 +265,11 @@ class MultiAssetBacktestEngine:
             'initial_cash': initial_assets,
             'total_invested': total_invested,
             'final_assets': final_assets,
+            'final_cash': final_cash,
+            'final_position_value': final_position_value,
             'absolute_return': absolute_return,
-            'total_return_pct': asset_performance['total_return_pct'],
-            'annual_return_pct': asset_performance['annual_return_pct'],
+            'total_return_pct': total_return,
+            'annual_return_pct': annual_return,
             'max_drawdown_pct': asset_performance['max_drawdown_pct'],
             'max_drawdown_days': asset_performance['max_drawdown_days'],
             'volatility_pct': asset_performance['volatility_pct'],
@@ -273,7 +278,6 @@ class MultiAssetBacktestEngine:
             'backtest_days': days
         }
     
-
     
     @staticmethod
     def calculate_asset_performance(price_data, start_date, end_date):
@@ -384,3 +388,142 @@ class MultiAssetBacktestEngine:
     def visualize(self, backtest_result: Dict):
         """可视化回测结果"""
         Reporting.visualize_strategy_result(backtest_result)
+
+    @staticmethod
+    def verify_index_following(backtest_result: Dict, price_data: Dict[str, pd.DataFrame], target_symbol: str) -> Dict:
+        """
+        验证定投策略是否正确跟随目标指数
+        
+        定投策略的跟随性验证方法：
+        1. 计算定投的累计收益率 = (持仓价值 - 累计投入) / 累计投入
+        2. 计算指数的累计收益率 = (当前价格 - 基准价格) / 基准价格
+        3. 比较这两个收益率序列的相关性
+        
+        参数:
+            backtest_result: 回测结果
+            price_data: 价格数据字典
+            target_symbol: 目标指数代码
+        
+        返回:
+            验证结果字典，包含相关性等指标
+        """
+        if target_symbol not in price_data:
+            print(f"⚠️  目标指数 {target_symbol} 不在价格数据中")
+            return {}
+        
+        # 获取每日持仓数据
+        daily_positions = backtest_result['daily_positions']
+        if daily_positions.empty:
+            print("⚠️  每日持仓数据为空")
+            return {}
+        
+        # 获取目标指数价格数据
+        target_price_df = price_data[target_symbol]
+          
+        # 对齐日期
+        common_dates = daily_positions.index.intersection(target_price_df.index)
+        if len(common_dates) == 0:
+            print("⚠️  没有共同的日期")
+            return {}
+        
+        # 提取持仓价值、累计投入和指数价格
+        position_values = daily_positions.loc[common_dates, f'{target_symbol}_value']
+        total_invested = daily_positions.loc[common_dates, 'total_invested']
+        
+        # 确保index_prices的长度与common_dates一致，处理重复日期
+        index_prices_subset = target_price_df.loc[common_dates, 'close']
+        if len(index_prices_subset) != len(common_dates):
+            # 去重，保留最后一个
+            index_prices = index_prices_subset[~index_prices_subset.index.duplicated(keep='last')]
+            # 重新对齐
+            index_prices = index_prices.reindex(common_dates)
+        else:
+            index_prices = index_prices_subset
+        
+        # 计算定投的累计收益率
+        # 累计收益率 = (持仓价值 - 累计投入) / 累计投入
+        # 避免除以0，将total_invested为0的日期的收益率设为0
+        strategy_returns = pd.Series(index=common_dates, dtype=float)
+        valid_invested = total_invested > 0
+        strategy_returns.loc[valid_invested] = (position_values.loc[valid_invested] - total_invested.loc[valid_invested]) / total_invested.loc[valid_invested]
+        strategy_returns.loc[~valid_invested] = 0.0
+        
+        # 计算指数本身的累计收益率（正确方法）
+        # 指数收益率 = (当前价格 - 初始价格) / 初始价格
+        initial_index_price = index_prices.iloc[0]
+        index_returns = (index_prices - initial_index_price) / initial_index_price
+        
+        # 确保索引完全一致
+        assert len(strategy_returns) == len(index_returns), f"长度不匹配: strategy_returns={len(strategy_returns)}, index_returns={len(index_returns)}"
+        assert (strategy_returns.index == index_returns.index).all(), "索引不完全一致"
+        
+        # 移除NaN值
+        strategy_returns_clean = strategy_returns.dropna()
+        index_returns_clean = index_returns.dropna()
+        
+        # 使用交集确保索引一致
+        common_clean_dates = strategy_returns_clean.index.intersection(index_returns_clean.index)
+        strategy_returns_aligned = strategy_returns_clean.loc[common_clean_dates]
+        index_returns_aligned = index_returns_clean.loc[common_clean_dates]
+        
+        # 计算相关性
+        if len(strategy_returns_aligned) > 1:
+            correlation = strategy_returns_aligned.corr(index_returns_aligned)
+        else:
+            correlation = 0.0
+        
+        # 计算跟踪误差（Tracking Error）
+        # 跟踪误差 = 定投收益率与指数收益率差异的标准差
+        if len(strategy_returns_aligned) > 1:
+            tracking_error = (strategy_returns_aligned - index_returns_aligned).std() * 100
+        else:
+            tracking_error = 0.0
+        
+        # 计算信息比率（Information Ratio）
+        # 信息比率 = (定投收益率 - 指数收益率) / 跟踪误差
+        if len(strategy_returns_aligned) > 1 and tracking_error > 0:
+            excess_return = strategy_returns_aligned.mean() - index_returns_aligned.mean()
+            information_ratio = (excess_return * 100) / tracking_error
+        else:
+            information_ratio = 0.0
+        
+        # 计算最终收益率的差异
+        final_strategy_return = strategy_returns_aligned.iloc[-1]
+        final_index_return = index_returns_aligned.iloc[-1]
+        return_difference = final_strategy_return - final_index_return
+        
+        verification_result = {
+            'correlation': correlation,
+            'tracking_error_pct': tracking_error,
+            'information_ratio': information_ratio,
+            'final_strategy_return_pct': final_strategy_return * 100,
+            'final_index_return_pct': final_index_return * 100,
+            'return_difference_pct': return_difference * 100,
+            'data_points': len(common_clean_dates)
+        }
+        
+        # 打印验证结果
+        print(f"\n{'='*60}")
+        print(f"📊 指数跟随性验证 - 目标: {target_symbol}")
+        print(f"{'='*60}")
+        print(f"相关性系数: {correlation:.4f} (越接近1越好)")
+        print(f"跟踪误差: {tracking_error:.2f}% (越小越好)")
+        print(f"信息比率: {information_ratio:.4f}")
+        print(f"定投最终收益率: {final_strategy_return*100:.2f}%")
+        print(f"指数最终收益率: {final_index_return*100:.2f}%")
+        print(f"收益率差异: {return_difference*100:.2f}%")
+        print(f"数据点数: {len(common_clean_dates)}")
+        
+        # 判断跟随性
+        if correlation >= 0.95:
+            print(f"✅ 跟随性优秀 (相关性 >= 0.95)")
+        elif correlation >= 0.90:
+            print(f"⚠️  跟随性良好 (相关性 >= 0.90)")
+        elif correlation >= 0.80:
+            print(f"⚠️  跟随性一般 (相关性 >= 0.80)")
+        else:
+            print(f"❌ 跟随性较差 (相关性 < 0.80)")
+        
+        print(f"{'='*60}")
+        
+        return verification_result

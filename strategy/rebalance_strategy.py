@@ -121,19 +121,26 @@ class RebalanceStrategy(MultiAssetStrategy):
                           current_positions: Dict[str, Position],
                           date: datetime) -> Dict[str, Dict]:
         """执行再平衡操作"""
-        # 计算当前总资产价值
-        total_value = current_cash
+        # 计算当前持仓价值（不包括现金）
+        position_value = 0
         for symbol, position in current_positions.items():
             if symbol in current_prices:
                 position.update_value(current_prices[symbol])
-                total_value += position.value
+                position_value += position.value
+
+        # 记录再平衡前的权重
+        before_weights = {}
+        for symbol, position in current_positions.items():
+            if symbol in current_prices:
+                position.update_value(current_prices[symbol])
+                before_weights[symbol] = position.value / position_value if position_value > 0 else 0
 
         signals = {}
         
         # 为每个目标资产计算目标价值并生成交易信号
         for asset_code, target_weight in self.target_weights.items():
             if asset_code in current_prices:
-                target_value = total_value * target_weight
+                target_value = position_value * target_weight
                 current_value = 0
                 
                 if asset_code in current_positions:
@@ -214,6 +221,33 @@ class RebalanceStrategy(MultiAssetStrategy):
                     'amount': 0,
                     'description': '非目标资产'
                 }
+        
+        # 打印再平衡信息
+        buy_info = []
+        sell_info = []
+        for symbol, signal in signals.items():
+            if signal['action'] == 'buy':
+                buy_info.append(f"{symbol}买入{signal['quantity']:.2f}份")
+            elif signal['action'] == 'sell':
+                sell_info.append(f"{symbol}卖出{signal['quantity']:.2f}份")
+        
+        # 构建权重信息
+        weight_info = []
+        for symbol in self.target_weights.keys():
+            before_weight = before_weights.get(symbol, 0)
+            target_weight = self.target_weights[symbol]
+            weight_info.append(f"{symbol}:{before_weight:.1%}->{target_weight:.1%}")
+        
+        # 构建输出字符串
+        output_parts = [f"{date.strftime('%Y-%m-%d')}"]
+        if buy_info:
+            output_parts.append(','.join(buy_info))
+        if sell_info:
+            output_parts.append(','.join(sell_info))
+        if weight_info:
+            output_parts.append(','.join(weight_info))
+        
+        print(' '.join(output_parts))
         
         # 更新再平衡日期
         self.last_rebalanced_date = datetime(date.year, date.month, date.day)
